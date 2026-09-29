@@ -18,9 +18,12 @@
       <button id="merge" title="Append pages from PDFs or images (or drop them anywhere)">Insert</button>
       <button id="blank" title="Add a blank page">+ Page</button>
       <button id="ocr" title="Recognize text in scanned pages (runs on your device)">OCR</button>
+      <button id="pageText" title="Add page numbers, a header or footer, Bates numbers or a watermark to many pages">Header/Footer</button>
       <button id="extract" title="Save a page range as a new PDF (Ctrl+click thumbnails to pre-fill it)">Extract</button>
       <button id="save" title="Download edited PDF (Ctrl+S)">Save</button>
       <button id="print" title="Print (Ctrl+P)">Print</button>
+      <button id="compress" title="Download a smaller copy: shrinks big images and drops unused data">Compress</button>
+      <button id="lockBtn" title="Password-protect saved files">Password</button>
     </span>
     <span class="group" id="tools">
       <button data-tool="select" class="on" title="Select, move and resize items, or select page text to copy (V)">Select</button>
@@ -40,6 +43,7 @@
       <button data-tool="check" title="Checkmark stamp" aria-label="Checkmark">✓</button>
       <button data-tool="cross" title="Cross stamp" aria-label="Cross">✗</button>
       <button data-tool="date" title="Today's date">Date</button>
+      <button data-tool="field" title="Drag a box to add a fillable form field (text, checkbox or dropdown)">Field</button>
     </span>
     <span class="group">
       <input id="color" type="color" value="#000000" title="Color">
@@ -87,7 +91,61 @@
     <p><button id="padClear">Clear</button> <button id="padUse">Use drawing</button></p>
     <p><input id="typed" placeholder="…or type your name"> <button id="typedUse">Use typed</button></p>
     <div id="saved"></div>
+    <h3>Digital signature</h3>
+    <p class="hint">Sign the saved file with your certificate (.p12 or .pfx). PDF readers then show who signed it and whether anything changed since. Do this last: any later edit breaks the signature.</p>
+    <p><button id="certSign">Sign with certificate…</button></p>
+    <input id="certFile" type="file" accept=".p12,.pfx,application/x-pkcs12" hidden>
     <p><button id="sigClose">Cancel</button></p>
+  </dialog>
+
+  <dialog id="pwDlg">
+    <form method="dialog" class="form">
+      <p id="pwMsg"></p>
+      <label>Password <input id="pw" type="password" autocomplete="off"></label>
+      <label id="pw2Row">Type it again <input id="pw2" type="password" autocomplete="off"></label>
+      <p><button value="ok">OK</button> <button value="" formnovalidate>Cancel</button></p>
+    </form>
+  </dialog>
+
+  <dialog id="fieldDlg">
+    <form method="dialog" class="form">
+      <h3>New form field</h3>
+      <label>Type
+        <select id="fieldKind">
+          <option value="text">Text</option>
+          <option value="multiline">Multi-line text</option>
+          <option value="checkbox">Checkbox</option>
+          <option value="dropdown">Dropdown</option>
+        </select>
+      </label>
+      <label>Name <input id="fieldName" required></label>
+      <label id="fieldOptionsRow">Choices, separated by commas <input id="fieldOptions" placeholder="Yes, No, Maybe"></label>
+      <p><button value="ok">Add field</button> <button value="" formnovalidate>Cancel</button></p>
+    </form>
+  </dialog>
+
+  <dialog id="ptDlg">
+    <form method="dialog" class="form">
+      <h3>Header, footer or watermark</h3>
+      <label>Text <input id="ptText" value="Page {n} of {N}" required></label>
+      <p class="hint">{n} is the page number, {N} the last one. {n:6} pads to 6 digits, e.g. for Bates numbers: ACME{n:6}</p>
+      <label>Where
+        <select id="ptPos">
+          <option value="footer-center">Footer, centre</option>
+          <option value="footer-right">Footer, right</option>
+          <option value="footer-left">Footer, left</option>
+          <option value="header-center">Header, centre</option>
+          <option value="header-right">Header, right</option>
+          <option value="header-left">Header, left</option>
+          <option value="watermark">Watermark, diagonal</option>
+        </select>
+      </label>
+      <label>Pages <input id="ptPages" required></label>
+      <label>First number <input id="ptStart" type="number" value="1" min="0"></label>
+      <label>Size <input id="ptSize" type="number" value="10" min="4" max="200"></label>
+      <label>Color <input id="ptColor" type="color" value="#000000"></label>
+      <p><button value="ok">Add</button> <button value="" formnovalidate>Cancel</button></p>
+    </form>
   </dialog>
   <script type="module" src="/src/main.js"></script>
 </body>

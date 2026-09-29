@@ -1,7 +1,7 @@
 import * as pdfjs from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { PDFDocument, StandardFonts, degrees, PDFTextField, PDFCheckBox, PDFDropdown, PDFOptionList, PDFRadioGroup } from 'pdf-lib'
-import { bake as bakeWith, viewBox, addTextLayer, FONTS, arrowHead, ends, MARKS } from './bake.js'
+import { bake as bakeWith, viewBox, addTextLayer, addField, stampPages, FONTS, arrowHead, ends, MARKS } from './bake.js'
 import { parseRange } from './range.js'
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
@@ -25,15 +25,49 @@ addEventListener('unhandledrejection', e => alert(e.reason?.message ?? e.reason)
 // doc (pdf-lib) is the source of truth for pages; overlay items live in pages[i].items until Save bakes them in.
 let doc = null, pdf = null, pages = [], zoom = 1.25, tool = 'select', stamp = null, sel = null, name = 'document.pdf'
 let docBytes = null // what pdf was built from; undo steps share it instead of re-saving
+let lockPw = '' // saved files get this password; set when opening a locked PDF or with the Password button
 const picked = new Set()
 const status = msg => ($('status').textContent = msg)
 
 // ---------- loading & rendering ----------
-async function open(bytes, fileName) {
+// Shows a <dialog> holding a <form method="dialog">. Resolves with the value of the button that closed it ('' for Cancel or Esc).
+const ask = dlg => new Promise(res => {
+  dlg.returnValue = ''
+  dlg.showModal()
+  dlg.addEventListener('close', () => res(dlg.returnValue), { once: true })
+})
+// The typed password, or null on Cancel. With confirm it must be typed twice (for setting one).
+async function askPassword(msg, confirm = false) {
+  $('pwMsg').textContent = msg
+  $('pw').value = $('pw2').value = ''
+  $('pw2').setCustomValidity('')
+  $('pw2Row').hidden = $('pw2').disabled = !confirm
+  return (await ask($('pwDlg'))) === 'ok' ? $('pw').value : null
+}
+$('pw').oninput = $('pw2').oninput = () => $('pw2').setCustomValidity($('pw2').value === $('pw').value ? '' : 'The passwords don’t match.')
+
+// A pdf-lib document for these bytes, asking for the password if the file is locked. {} if the user gives up.
+async function loadPdf(bytes, fileName) {
   const d = await PDFDocument.load(bytes, { ignoreEncryption: true })
-  if (d.isEncrypted) return alert('Password-protected PDFs are not supported yet.')
+  if (!d.isEncrypted) return { d, pw: '' }
+  const { unlock } = await import('./crypt.js')
+  let plain = await unlock(bytes), pw = '', msg = `“${fileName}” is password-protected. Enter its password to open it.`
+  while (!plain) {
+    pw = await askPassword(msg)
+    if (pw === null) return {}
+    plain = await unlock(bytes, pw)
+    msg = `Wrong password for “${fileName}”. Try again.`
+  }
+  return { d: await PDFDocument.load(plain), pw }
+}
+
+async function open(bytes, fileName) {
+  const { d, pw } = await loadPdf(bytes, fileName)
+  if (!d) return
   doc = d
   name = fileName
+  lockPw = pw
+  syncLock()
   status('')
   pages = doc.getPages().map(() => ({ items: [] }))
   picked.clear()
@@ -226,7 +260,8 @@ async function insertFiles(files) {
   for (const f of files) {
     if (f.type === 'application/pdf') {
       if (!doc) { await open(await f.arrayBuffer(), f.name); continue }
-      const other = await PDFDocument.load(await f.arrayBuffer())
+      const { d: other } = await loadPdf(await f.arrayBuffer(), f.name)
+      if (!other) continue
       for (const p of await doc.copyPages(other, other.getPageIndices())) {
         doc.addPage(p)
         pages.push({ items: [] })
@@ -266,7 +301,93 @@ $('blank').onclick = async () => {
 $('save').onclick = async () => {
   if (!doc) return
   if (await applyRedactions()) status('Redacted content removed from the saved file.')
-  download(await bake(await doc.save(), pages), name)
+  download(await protect(await bake(await doc.save(), pages)), name)
+}
+// Saved bytes, encrypted when a password is set.
+const protect = async bytes => (lockPw ? (await import('./crypt.js')).lock(bytes, lockPw) : bytes)
+function syncLock() {
+  $('lockBtn').classList.toggle('on', !!lockPw)
+  $('lockBtn').title = lockPw ? 'Saved files need a password to open. Click to change or remove it' : 'Password-protect saved files'
+}
+$('lockBtn').onclick = async () => {
+  if (!doc) return
+  const pw = await askPassword(lockPw ? 'New password for saved files. Leave both empty to save without one.' : 'Saved files (Save, Extract, Compress) will need this password to open.', true)
+  if (pw === null) return
+  lockPw = pw
+  syncLock()
+  status(pw ? 'Password set. It applies to the files you save from now on.' : 'Saved files will not be password-protected.')
+}
+
+// ---------- compress ----------
+const mb = n => (n / 1048576).toFixed(n < 1048576 ? 2 : 1) + ' MB'
+$('compress').onclick = async () => {
+  if (!doc) return
+  $('compress').disabled = true
+  status('Compressing…')
+  try {
+    await applyRedactions()
+    const before = await bake(await doc.save(), pages)
+    const out = await (await import('./compress.js')).compress(before, recodeImage)
+    download(await protect(out.length < before.length ? out : before), name.replace(/\.pdf$/i, '') + '-compressed.pdf')
+    status(out.length < before.length ? `Compressed ${mb(before.length)} to ${mb(out.length)}.` : `Already compact (${mb(before.length)}): saved it unchanged.`)
+  } finally {
+    $('compress').disabled = false
+  }
+}
+
+// PDF readers ignore EXIF orientation but browsers apply it when decoding, so drop EXIF blocks first.
+function noExif(j) {
+  const parts = [j.subarray(0, 2)]
+  let p = 2
+  while (p + 4 <= j.length && j[p] === 0xff && j[p + 1] !== 0xda) { // marker segments up to start-of-scan
+    const len = (j[p + 2] << 8) | j[p + 3]
+    if (j[p + 1] !== 0xe1) parts.push(j.subarray(p, p + 2 + len))
+    p += 2 + len
+  }
+  parts.push(j.subarray(p))
+  return new Blob(parts, { type: 'image/jpeg' })
+}
+
+// Re-encodes one PDF image as JPEG for compress(). ponytail: caps the long side at 2000 px (about 170 dpi
+// on a full A4 page) at 75% quality. Sizing each image to its real dpi needs its placement from the content streams.
+async function recodeImage(input, width, height) {
+  let src
+  if (input.jpeg) src = await createImageBitmap(noExif(input.jpeg)).catch(() => null)
+  else {
+    const { raw, comps } = input, px = new Uint8ClampedArray(width * height * 4), g = comps === 1
+    if (raw.length < width * height * comps) return null
+    for (let p = 0, q = 0; p < px.length; p += 4, q += comps) {
+      px[p] = raw[q]; px[p + 1] = raw[g ? q : q + 1]; px[p + 2] = raw[g ? q : q + 2]; px[p + 3] = 255
+    }
+    src = await createImageBitmap(new ImageData(px, width, height))
+  }
+  if (!src || src.width !== width || src.height !== height) return null
+  const k = Math.min(1, 2000 / Math.max(width, height))
+  const c = new OffscreenCanvas(Math.max(1, Math.round(width * k)), Math.max(1, Math.round(height * k)))
+  c.getContext('2d').drawImage(src, 0, 0, c.width, c.height)
+  const blob = await c.convertToBlob({ type: 'image/jpeg', quality: 0.75 })
+  return { data: new Uint8Array(await blob.arrayBuffer()), width: c.width, height: c.height }
+}
+
+// ---------- header / footer / watermark ----------
+$('ptPos').onchange = () => {
+  const wm = $('ptPos').value === 'watermark'
+  if (wm && +$('ptSize').value <= 14) { $('ptSize').value = 60; $('ptColor').value = '#808080' }
+  if (!wm && +$('ptSize').value >= 40) { $('ptSize').value = 10; $('ptColor').value = '#000000' }
+}
+$('ptPages').oninput = () => {
+  try { $('ptPages').setCustomValidity(parseRange($('ptPages').value, pages.length).length ? '' : 'Enter pages, e.g. 1-3, 5, 8-') }
+  catch (e) { $('ptPages').setCustomValidity(e.message) }
+}
+$('pageText').onclick = async () => {
+  if (!doc) return
+  $('ptPages').value = `1-${pages.length}`
+  $('ptPages').oninput()
+  if ((await ask($('ptDlg'))) !== 'ok') return
+  mark()
+  const opts = { text: $('ptText').value, pos: $('ptPos').value, size: +$('ptSize').value || 10, color: $('ptColor').value, start: +$('ptStart').value || 0 }
+  await stampPages(doc, parseRange($('ptPages').value, pages.length), opts, loadFont)
+  await refresh(false)
 }
 $('extract').onclick = async () => {
   if (!doc) return
@@ -279,7 +400,7 @@ $('extract').onclick = async () => {
   const src = await PDFDocument.load(await bake(await doc.save(), pages))
   const out = await PDFDocument.create()
   for (const p of await out.copyPages(src, which)) out.addPage(p)
-  download(await out.save(), name.replace(/\.pdf$/i, '') + '-extract.pdf')
+  download(await protect(await out.save()), name.replace(/\.pdf$/i, '') + '-extract.pdf')
 }
 // Prints the saved result rendered as images, so it works the same in every browser and the desktop app.
 // ponytail: 150 dpi raster, and long documents take memory. For vector output, print the saved PDF from a viewer.
@@ -455,14 +576,17 @@ function startTool(e, i, layer) {
     // 22 view units is the icon size PDF readers draw for a sticky note with no appearance stream.
     if (text && text.trim()) { add({ type: 'note', x: x - 11, y: y - 11, w: 22, h: 22, text: text.trim() }); buildNotes() }
     setTool('select')
-  } else if (tool === 'whiteout' || tool === 'highlight' || tool === 'redact') {
-    const [type, color, opacity] = { whiteout: ['rect', '#ffffff', 1], highlight: ['rect', '#ffeb3b', 0.4], redact: ['redact', '#000000', 1] }[tool]
+  } else if (tool === 'whiteout' || tool === 'highlight' || tool === 'redact' || tool === 'field') {
+    const [type, color, opacity] = { whiteout: ['rect', '#ffffff', 1], highlight: ['rect', '#ffeb3b', 0.4], redact: ['redact', '#000000', 1], field: ['rect', '#2563eb', 0.2] }[tool]
     const it = { type, x, y, w: 0, h: 0, color, opacity }
     add(it)
     drag(e, (dx, dy) => {
       Object.assign(it, { x: Math.min(x, x + dx), y: Math.min(y, y + dy), w: Math.abs(dx), h: Math.abs(dy) })
       place(it.node, it)
-    }, () => it.w < 3 && it.h < 3 && remove(i, it))
+    }, () => {
+      if (tool === 'field') { remove(i, it); if (it.w >= 6 && it.h >= 6) newField(i, it) }
+      else if (it.w < 3 && it.h < 3) remove(i, it)
+    })
   } else if (['rect', 'ellipse', 'line', 'arrow'].includes(tool)) {
     const it = { type: 'shape', kind: tool, x, y, w: 0, h: 0, a: [0, 0], b: [1, 1], color, width: stroke() }
     add(it)
@@ -501,6 +625,27 @@ function startTool(e, i, layer) {
     }
     img.src = stamp.src
   }
+}
+
+// ---------- new form fields ----------
+const fieldNames = () => { try { return new Set(doc.getForm().getFields().map(f => f.getName())) } catch { return new Set() } }
+$('fieldName').oninput = () => {
+  const n = $('fieldName').value.trim()
+  $('fieldName').setCustomValidity(fieldNames().has(n) ? 'A field with this name already exists.' : n.includes('.') ? 'Names can’t contain dots.' : '')
+}
+$('fieldKind').onchange = () => ($('fieldOptionsRow').hidden = $('fieldKind').value !== 'dropdown')
+async function newField(i, box) {
+  const taken = fieldNames()
+  let n = 1
+  while (taken.has('Field ' + n)) n++
+  $('fieldName').value = 'Field ' + n
+  $('fieldName').oninput()
+  $('fieldKind').onchange()
+  if ((await ask($('fieldDlg'))) !== 'ok') return
+  const options = $('fieldOptions').value.split(',').map(s => s.trim()).filter(Boolean)
+  addField(doc, i, { kind: $('fieldKind').value, name: $('fieldName').value.trim(), options, x: box.x, y: box.y, w: box.w, h: box.h })
+  await refresh()
+  status('Field added. Fill it in the side panel, or drag again to add another.')
 }
 
 // Outline, ellipse, line or arrow, drawn in view units relative to the item's box.
@@ -639,6 +784,7 @@ function setTool(t) {
     cross: 'Click to place crosses (size follows the font size). Esc when done.',
     date: "Click to place today's date",
     redact: 'Drag over content to black it out. Saving deletes it from the file.',
+    field: 'Drag a box where the form field goes',
   }[t] ?? '')
 }
 document.querySelectorAll('#tools [data-tool]').forEach(b => (b.onclick = () => setTool(b.dataset.tool)))
@@ -885,3 +1031,30 @@ $('typedUse').onclick = () => {
   useSig(trim(c))
 }
 $('sigClose').onclick = () => $('sigDlg').close()
+
+// Certificate (PKI) signature over the finished file, downloaded as a new copy.
+$('certSign').onclick = () => $('certFile').click()
+$('certFile').onchange = async e => {
+  const f = e.target.files[0]
+  e.target.value = ''
+  if (!f) return
+  $('sigDlg').close()
+  const { readP12, signPdf } = await import('./sign.js')
+  const bytes = new Uint8Array(await f.arrayBuffer())
+  let id = null, msg = `Password for the certificate “${f.name}”:`
+  while (!id) {
+    const pw = await askPassword(msg)
+    if (pw === null) return
+    try { id = readP12(bytes, pw) } catch (err) {
+      if (!/password/i.test(err.message)) throw err
+      msg = `Wrong password for “${f.name}”. Try again.`
+    }
+  }
+  const reason = prompt(`Signing as ${id.name}. Reason for signing (optional):`, '')
+  if (reason === null) return
+  status('Signing…')
+  await applyRedactions()
+  const out = await signPdf(await bake(await doc.save(), pages), id, { reason: reason.trim() })
+  download(out, name.replace(/\.pdf$/i, '') + '-signed.pdf')
+  status(`Signed by ${id.name}.${lockPw ? ' The signed copy is not password-protected.' : ''} Any later change to that file breaks the signature.`)
+}

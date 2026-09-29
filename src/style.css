@@ -68,6 +68,12 @@ dialog { background: var(--bar); color: var(--fg); border: 1px solid var(--line)
 #forms label { display: block; margin-bottom: 10px; font-size: 12px; overflow-wrap: anywhere; }
 #forms input:not([type=checkbox]), #forms select { display: block; width: 100%; margin-top: 2px; }
 
+.form label { display: block; margin: 8px 0; }
+.form input:not([type=color]), .form select { display: block; width: 100%; margin-top: 2px; padding: 4px 6px; }
+.form, .hint { max-width: 460px; }
+.hint { color: var(--muted); font-size: 12px; }
+#sigDlg h3 { margin-bottom: 0; }
+
 #pad { background: #fff; border: 1px solid var(--control); touch-action: none; max-width: 100%; }
 #saved img { height: 50px; background: #fff; border: 1px solid var(--control); margin: 4px; cursor: pointer; }
 

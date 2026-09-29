@@ -1,7 +1,7 @@
 // Burns overlay items into the PDF. Pure pdf-lib, so it runs in Node too (see test/).
 // Item coords are "view units": the page as displayed (rotation applied) at zoom 1, y down.
 import {
-  PDFDocument, PDFString, StandardFonts, LineCapStyle, TextRenderingMode, rgb,
+  PDFDocument, PDFString, StandardFonts, LineCapStyle, TextRenderingMode, rgb, degrees,
   pushGraphicsState, popGraphicsState, concatTransformationMatrix, setTextRenderingMode, setCharacterSqueeze,
 } from 'pdf-lib'
 
@@ -40,6 +40,9 @@ function isolate(page) {
     ctx.register(ctx.contentStream([pushGraphicsState()])),
     ctx.register(ctx.contentStream([popGraphicsState()])),
   )
+  // pdf-lib keeps drawing into one cached stream whose encoded bytes are cached on save(), so anything drawn
+  // after a save would be lost (Header/Footer twice on one document). Make it start a new stream.
+  page.contentStream = undefined
 }
 
 const fonts = new WeakMap() // doc -> Map(name -> embedded font)
@@ -81,6 +84,54 @@ export async function addTextLayer(doc, i, lines) {
     page.drawText(text, { x: l.x, y: H - l.y, size: l.size, font })
   }
   page.pushOperators(popGraphicsState())
+}
+
+// A fillable form field over a box on page i (view units). kind: text | multiline | checkbox | dropdown.
+// The widget turns with the page rotation, so it reads upright as displayed.
+export function addField(doc, i, { kind, name, options = [], x, y, w, h }) {
+  const page = doc.getPage(i), { h: H, M } = viewBox(page), form = doc.getForm()
+  const r = ((page.getRotation().angle % 360) + 360) % 360
+  const [x0, y0] = toUser(M, x, H - y - h), [x1, y1] = toUser(M, x + w, H - y)
+  const rx = Math.min(x0, x1), ry = Math.min(y0, y1), bw = 1, b = bw / 2
+  // addToPage anchors the box at a corner that depends on the rotation; undo that so it lands on rx, ry.
+  const [ax, ay] = { 0: [rx + b, ry + b], 90: [rx + h - b, ry + b], 180: [rx + w - b, ry + h - b], 270: [rx + b, ry + w - b] }[r]
+  let f
+  if (kind === 'checkbox') f = form.createCheckBox(name)
+  else if (kind === 'dropdown') { f = form.createDropdown(name); f.addOptions(options) }
+  else { f = form.createTextField(name); if (kind === 'multiline') f.enableMultiline() }
+  f.addToPage(page, { x: ax, y: ay, width: w - bw, height: h - bw, rotate: degrees(r), borderWidth: bw, borderColor: rgb(0.6, 0.6, 0.6), backgroundColor: rgb(1, 1, 1) })
+  return f
+}
+
+// Text on each listed page: a header, a footer or a diagonal watermark. In text, {n} is the page's number
+// (counting from start), {N} the last number, and {n:6} pads with zeros to 6 digits (Bates numbering).
+// pos: header-left|center|right, footer-left|center|right, watermark.
+export async function stampPages(doc, which, { text, pos, size = 10, color = '#000000', start = 1 }, loadFont) {
+  const last = start + which.length - 1, M0 = 30
+  for (const [k, i] of which.entries()) {
+    const s = text.replace(/\{(n|N)(?::(\d+))?\}/g, (_, v, pad) => String(v === 'n' ? start + k : last).padStart(+pad || 0, '0'))
+    let font = await getFont(doc, StandardFonts.Helvetica)
+    if (loadFont && missing(font, s).length) font = await getFont(doc, FONTS[StandardFonts.Helvetica].ttf, loadFont)
+    const line = clean(font, s), tw = font.widthOfTextAtSize(line, size), cap = size * 0.7
+    const page = doc.getPage(i), { w: W, h: H, M } = viewBox(page)
+    const opts = { size, font, color: hex(color) }
+    if (pos === 'watermark') {
+      const a = Math.atan2(H, W)
+      Object.assign(opts, {
+        x: W / 2 - (tw / 2) * Math.cos(a) + (cap / 2) * Math.sin(a),
+        y: H / 2 - (tw / 2) * Math.sin(a) - (cap / 2) * Math.cos(a),
+        rotate: degrees((a * 180) / Math.PI), opacity: 0.25,
+      })
+    } else {
+      const [v, hz] = pos.split('-')
+      opts.y = v === 'header' ? H - M0 - cap : M0
+      opts.x = hz === 'left' ? M0 : hz === 'right' ? W - M0 - tw : (W - tw) / 2
+    }
+    isolate(page)
+    page.pushOperators(pushGraphicsState(), concatTransformationMatrix(...M))
+    page.drawText(line, opts)
+    page.pushOperators(popGraphicsState())
+  }
 }
 
 // loadFont(fileName) -> TTF bytes. Without it, text the standard fonts can't draw is saved with '?'.
