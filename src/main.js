@@ -776,6 +776,10 @@ function setTool(t) {
   tool = t
   document.body.className = 'tool-' + t
   document.querySelectorAll('#tools [data-tool]').forEach(b => b.classList.toggle('on', b.dataset.tool === t))
+  // A shortcut for a tool on another tab brings that tab up, so the active tool is always visible.
+  const shown = `#tools .panel[data-panel="${$('tools').dataset.tab}"] [data-tool="${t}"]`
+  const panel = document.querySelector(`#tools .panel [data-tool="${t}"]`)?.closest('.panel')
+  if (panel && !document.querySelector(shown)) showTab(panel.dataset.panel)
   status({
     stamp: 'Click on a page to place it (Esc to cancel)',
     edit: 'Click a line of text to edit it',
@@ -788,6 +792,16 @@ function setTool(t) {
   }[t] ?? '')
 }
 document.querySelectorAll('#tools [data-tool]').forEach(b => (b.onclick = () => setTool(b.dataset.tool)))
+
+// Ribbon tabs only change which tool buttons show; CSS reads data-tab.
+function showTab(t) {
+  $('tools').dataset.tab = t
+  document.querySelectorAll('#tabs [data-tab]').forEach(b => b.classList.toggle('on', b.dataset.tab === t))
+}
+document.querySelectorAll('#tabs [data-tab]').forEach(b => (b.onclick = () => showTab(b.dataset.tab)))
+showTab('edit')
+$('emptyOpen').onclick = () => $('file').click()
+$('emptyBlank').onclick = () => $('blank').click()
 
 const useStamp = (src, width) => { stamp = { src, width }; setTool('stamp'); $('sigDlg').close() }
 
